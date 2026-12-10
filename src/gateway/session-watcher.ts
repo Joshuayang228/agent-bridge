@@ -238,14 +238,19 @@ export class SessionWatcher {
       const s = statSync(state.file);
       if (s.size <= state.size) return;
 
-      const fd = openSync(state.file, "r");
-      const length = s.size - state.size;
+      const maxRead = 2 * 1024 * 1024;
+      const length = Math.min(s.size - state.size, maxRead);
       const buf = Buffer.alloc(length);
-      readSync(fd, buf, 0, length, state.size);
-      closeSync(fd);
+      const fd = openSync(state.file, "r");
+      let bytesRead = 0;
+      try {
+        bytesRead = readSync(fd, buf, 0, length, state.size);
+      } finally {
+        closeSync(fd);
+      }
 
-      state.size = s.size;
-      state.buffer += buf.toString("utf-8");
+      state.size += bytesRead;
+      state.buffer += buf.subarray(0, bytesRead).toString("utf-8");
 
       const lines = state.buffer.split("\n");
       state.buffer = lines.pop() ?? "";

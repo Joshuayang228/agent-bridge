@@ -126,14 +126,14 @@ export class CodexAdapter implements SessionAdapter {
       while (totalLen < 256 * 1024) {
         const bytesRead = readSync(fd, buf, 0, chunkSize, totalLen);
         if (bytesRead === 0) break;
-        const nlIdx = buf.indexOf(0x0a, 0, "utf-8");
+        const slice = buf.subarray(0, bytesRead);
+        const nlIdx = slice.indexOf(0x0a);
         if (nlIdx >= 0) {
-          // 找到换行符，只取到换行符位置
-          chunks.push(Buffer.from(buf.subarray(0, nlIdx)));
+          chunks.push(Buffer.from(slice.subarray(0, nlIdx)));
           totalLen += nlIdx;
           break;
         }
-        chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+        chunks.push(Buffer.from(slice));
         totalLen += bytesRead;
       }
       const firstLine = Buffer.concat(chunks).toString("utf-8");

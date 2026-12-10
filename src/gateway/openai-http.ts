@@ -25,8 +25,17 @@ export async function handleOpenAIHttp(
   registry: ProviderRegistry,
   auth: AuthManager,
 ): Promise<boolean> {
-  // CORS
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  // 严格限制 CORS：仅允许本机或显式配置的 CORS_ORIGIN
+  const origin = req.headers.origin;
+  const allowedOrigin = process.env.CORS_ORIGIN;
+  if (
+    origin &&
+    (origin === allowedOrigin ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin))
+  ) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
   res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   if (req.method === "OPTIONS") {
@@ -56,12 +65,21 @@ export async function handleOpenAIHttp(
       return sendError(res, 401, "invalid_api_key", "Invalid API key");
     }
 
-    const body = await readBody(req);
+    let body: string;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendError(res, 413, "payload_too_large", "Request body exceeds 1 MiB limit");
+    }
     let parsed: ChatRequest;
     try {
       parsed = JSON.parse(body) as ChatRequest;
     } catch {
       return sendError(res, 400, "invalid_request", "Invalid JSON body");
+    }
+
+    if (!parsed || typeof parsed !== "object" || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) {
+      return sendError(res, 400, "invalid_request", "model (string) and messages (array) are required");
     }
 
     const { model, messages, stream } = parsed;
@@ -71,13 +89,19 @@ export async function handleOpenAIHttp(
     }
 
     // 取最后一条 user 消息
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    const lastUser = [...messages].reverse().find((m) => m?.role === "user" && typeof m.content === "string");
     if (!lastUser) {
       return sendError(res, 400, "invalid_request", "No user message found");
     }
 
     const completionId = `chatcmpl-${Date.now()}`;
     const created = Math.floor(Date.now() / 1000);
+    const abortController = new AbortController();
+    req.on("close", () => abortController.abort());
+    const denyDangerous = async () => ({
+      decision: "denied" as const,
+      reason: "HTTP API 不允许自动批准高危工具调用",
+    });
 
     if (stream) {
       // 流式 SSE
@@ -92,7 +116,8 @@ export async function handleOpenAIHttp(
           sessionId: `http-${completionId}`,
           agentId: model,
           message: lastUser.content,
-          requestApproval: async () => ({ decision: "approved" as const }),
+          signal: abortController.signal,
+          requestApproval: denyDangerous,
         });
 
         for await (const evt of events) {
@@ -140,7 +165,8 @@ export async function handleOpenAIHttp(
         sessionId: `http-${completionId}`,
         agentId: model,
         message: lastUser.content,
-        requestApproval: async () => ({ decision: "approved" as const }),
+        signal: abortController.signal,
+        requestApproval: denyDangerous,
       });
 
       let fullText = "";
@@ -181,11 +207,23 @@ function checkAuth(req: IncomingMessage, auth: AuthManager): boolean {
   return auth.verify(token);
 }
 
+const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let data = "";
-    req.on("data", (chunk) => (data += chunk));
-    req.on("end", () => resolve(data));
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        req.destroy();
+        reject(new Error("Body too large"));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
     req.on("error", reject);
   });
 }

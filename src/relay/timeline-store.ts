@@ -62,10 +62,13 @@ export class TimelineStore {
 
     if (opts.wal !== false) {
       this.db.pragma("journal_mode = WAL");
+      this.db.pragma("synchronous = NORMAL");
     }
+    this.db.pragma("busy_timeout = 5000");
     this.db.pragma("foreign_keys = ON");
 
     this.migrate();
+    this.cleanOldEvents();
   }
 
   // ─── 初始化 schema ───
@@ -121,7 +124,7 @@ export class TimelineStore {
     const result = stmt.run(
       input.agentId,
       input.eventType,
-      JSON.stringify(input.eventData),
+      JSON.stringify(input.eventData ?? null),
       Date.now(),
     );
     return Number(result.lastInsertRowid);
@@ -319,11 +322,17 @@ interface RawAgentRow {
 }
 
 function rowToEvent(row: RawEventRow): StoredTimelineEvent {
+  let eventData: unknown = null;
+  try {
+    eventData = JSON.parse(row.event_data);
+  } catch {
+    eventData = row.event_data;
+  }
   return {
     seq: row.seq,
     agentId: row.agent_id,
     eventType: row.event_type,
-    eventData: JSON.parse(row.event_data),
+    eventData,
     createdAt: row.created_at,
   };
 }

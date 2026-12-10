@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 端到端测试脚本 —— 模拟手机端连 relay，跑全流程
  *
  * 用法：npx tsx scripts/e2e-test.ts [pairingCode]
@@ -13,8 +13,8 @@
 
 import WebSocket from "ws";
 
-const RELAY_URL = "ws://1.12.224.119:18790/mobile";
-const PAIRING_CODE = process.argv[2] ?? "200530";
+const RELAY_URL = "ws://127.0.0.1:18790/mobile";
+const PAIRING_CODE = process.argv[2] ?? process.env.PAIRING_CODE ?? "";
 
 let reqId = 0;
 let ws: WebSocket;

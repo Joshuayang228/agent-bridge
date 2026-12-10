@@ -22,6 +22,7 @@ import { PROTOCOL_VERSION, SERVER_NAME } from "../protocol/frames.js";
 import type { AuthManager } from "./auth.js";
 import type { SessionWatcher } from "./session-watcher.js";
 import type { ToolApprovalRequest, ToolApprovalResult } from "../providers/types.js";
+import { claudeHistory } from "./claude-history.js";
 
 // 每个连接的会话状态
 interface SessionState {
@@ -162,6 +163,24 @@ async function handleReq(
         const messages = sessions.history(params.sessionId, params.limit, offset);
         send(ws, makeResOk(frame.id, { messages, hasMore: offset + messages.length < all.length }));
       }
+      break;
+    }
+
+    case "cc.history.list": {
+      const params = (frame.params ?? {}) as { limit?: number };
+      const sessions = claudeHistory.listSessions(params.limit ?? 50);
+      send(ws, makeResOk(frame.id, { sessions, available: claudeHistory.isAvailable() }));
+      break;
+    }
+
+    case "cc.history.messages": {
+      const params = (frame.params ?? {}) as { sessionId: string; limit?: number; offset?: number };
+      const result = claudeHistory.getMessages(
+        params.sessionId,
+        params.limit ?? 20,
+        params.offset ?? 0,
+      );
+      send(ws, makeResOk(frame.id, result));
       break;
     }
 
@@ -313,10 +332,13 @@ async function handleChatSend(
       message: params.message,
       resumeSessionId,
       cwd,
+      signal: controller.signal,
       requestApproval: (req: ToolApprovalRequest) => {
         connections.deliver(ws, makeEvent(state, "agent", {
           type: "approval_required",
           id: req.id,
+          agentId: params.agentId,
+          sessionId: params.sessionId,
           toolName: req.toolName,
           input: req.input,
           description: req.description,
@@ -329,7 +351,11 @@ async function handleChatSend(
       if (controller.signal.aborted) break;
       if (evt.type === "delta") fullResponse += evt.text;
       if (evt.type === "done" && evt.text) fullResponse = evt.text;
-      connections.deliver(ws, makeEvent(state, "agent", evt));
+      connections.deliver(ws, makeEvent(state, "agent", {
+        ...evt,
+        agentId: params.agentId,
+        sessionId: params.sessionId,
+      }));
     }
 
     // 存 assistant 回复

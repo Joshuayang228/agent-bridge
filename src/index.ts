@@ -115,7 +115,20 @@ async function main() {
   // 用户在终端/IDE 跑外部 agent 时，实时把输出同步到所有已配对手机
   const sessionWatcher = new SessionWatcher(connections, [new CCAdapter(), new CodexAdapter()]);
   sessionWatcher.start();
-  startServer(registry, auth, sessions, connections, port, sessionWatcher);
+  const httpServer = startServer(registry, auth, sessions, connections, port, sessionWatcher);
+
+  const shutdown = (sig: string) => {
+    console.log(`\n[main] 收到 ${sig}，正在优雅退出...`);
+    connections.abortRunning();
+    sessionWatcher.stop();
+    for (const rc of connections.getAllRelayClients()) {
+      rc.close();
+    }
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
 
   // 如果配置了 RELAY_URL，为每个 agent 启动一个 relay client（每个 agent 独立注册到 relay）
   const relayUrl = process.env.RELAY_URL;
@@ -450,11 +463,14 @@ async function handleChatSendViaRelay(
       message: params.message,
       resumeSessionId,
       cwd,
+      signal: controller.signal,
       requestApproval: (req) => {
         console.log(`[relay-up] 审批请求: ${req.toolName} — ${req.description}`);
         relayClient.pushEvent("agent", {
           type: "approval_required",
           id: req.id,
+          agentId: params.agentId,
+          sessionId,
           toolName: req.toolName,
           input: req.input,
           description: req.description,
@@ -479,7 +495,11 @@ async function handleChatSendViaRelay(
           }
         }
       }
-      relayClient.pushEvent("agent", evt);
+      relayClient.pushEvent("agent", {
+        ...evt,
+        agentId: params.agentId,
+        sessionId,
+      });
       eventCount++;
     }
     console.log(`[relay-up] chat.send 完成: ${eventCount} 个事件, 回复 ${fullResponse.length} 字`);

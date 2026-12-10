@@ -30,6 +30,7 @@ export class ConnectionManager {
   add(ws: WebSocket) {
     this.connections.add(ws);
     ws.on("close", () => this.connections.delete(ws));
+    ws.on("error", () => this.connections.delete(ws));
   }
 
   /** 注入 relay client（家里 Gateway 启动时连云端 relay），按 agentId 管理多个 */
@@ -47,14 +48,27 @@ export class ConnectionManager {
     return [...this.relayClients.values()];
   }
 
-  /** 添加一个待审批请求，返回 Promise（等手机端批准/否决） */
+  /** 添加一个待审批请求，返回 Promise（带 5 分钟超时保护，防止永久锁死） */
   addPendingApproval(
     id: string,
     toolName: string,
     description: string,
+    timeoutMs = 5 * 60 * 1000,
   ): Promise<ToolApprovalResult> {
     return new Promise<ToolApprovalResult>((resolve) => {
-      this.pendingApprovals.set(id, { resolve, toolName, description });
+      const timer = setTimeout(() => {
+        if (this.pendingApprovals.delete(id)) {
+          resolve({ decision: "denied", reason: "审批超时，已自动拒绝" });
+        }
+      }, timeoutMs);
+      this.pendingApprovals.set(id, {
+        resolve: (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        toolName,
+        description,
+      });
     });
   }
 

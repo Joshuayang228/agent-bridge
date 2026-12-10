@@ -1,32 +1,40 @@
-# Agent Bridge Relay Dockerfile
-# 云端 VPS 跑 relay 模式（ws:// + SQLite 持久化）
-# 使用阿里云 Debian 镜像加速 apt-get（腾讯云服务器到国际网络慢）
-FROM node:22-slim
+# Agent Bridge Relay Dockerfile (Multi-stage, non-root)
+FROM node:22-slim AS builder
 
 WORKDIR /app
 
-# 切换阿里云 Debian 镜像 + 安装 better-sqlite3 编译工具链
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null \
-    || sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null \
-    ; apt-get update && apt-get install -y --no-install-recommends \
+ARG NPM_REGISTRY=https://registry.npmjs.org
+RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
-# 配置淘宝 npm 镜像加速 npm install
-RUN npm config set registry https://registry.npmmirror.com
-
-# 先复制 package*.json 利用 docker layer 缓存
+RUN npm config set registry "$NPM_REGISTRY"
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
-# 复制源码 + web 静态文件 + tsconfig
-COPY src/ ./src/
-COPY web/ ./web/
 COPY tsconfig.json ./
+COPY src/ ./src/
+RUN npx tsc
 
+# 精简仅保留生产依赖（含已编译好的 better-sqlite3 原生模块）
+RUN npm prune --omit=dev
+
+FROM node:22-slim AS runner
+
+WORKDIR /app
 ENV NODE_ENV=production
+
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/package.json ./package.json
+COPY web/ ./web/
+
+RUN mkdir -p /home/node/.agent-bridge && chown -R node:node /app /home/node/.agent-bridge
+USER node
 
 EXPOSE 18790
 
-# relay 模式启动
-CMD ["npx", "tsx", "src/index.ts", "--relay"]
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10s \
+  CMD node -e "require('http').get('http://127.0.0.1:18790/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+
+CMD ["node", "dist/index.js", "--relay"]

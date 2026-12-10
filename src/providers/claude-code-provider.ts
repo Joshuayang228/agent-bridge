@@ -12,10 +12,17 @@
  *   result                                      → done
  */
 
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { AgentConfig, AgentInput, AgentProvider, AgentEvent, ToolApprovalResult } from "./types.js";
 import type { AgentInfo } from "../protocol/frames.js";
+import {
+  assertSafeSessionId,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  killProcessTree,
+  MAX_LINE_BUFFER_BYTES,
+  MAX_STDERR_BYTES,
+  spawnCliSafely,
+} from "./process-utils.js";
 
 // Claude Code stream-json 的行类型
 interface CCLine {
@@ -55,11 +62,8 @@ export class ClaudeCodeProvider implements AgentProvider {
   readonly info: AgentInfo;
   private allowedTools: string[];
   private dangerousTools: Set<string>;
-  // 标记是否已收到 stream_event（启用 --include-partial-messages 后会变成 true）
-  // 一旦为 true，assistant 事件的 text delta 就跳过（已被 stream_event 流式推送过）
-  private streamEventSeen = false;
-  // 会话级已批准的工具（approved_for_session），同一会话内自动通过
-  private sessionApprovedTools = new Set<string>();
+  // 按 sessionId 隔离的会话级已批准工具白名单（最多保留 50 个会话）
+  private sessionApprovedTools = new Map<string, Set<string>>();
 
   constructor(config: AgentConfig) {
     this.info = {
@@ -72,65 +76,95 @@ export class ClaudeCodeProvider implements AgentProvider {
     this.dangerousTools = new Set(config.dangerousTools ?? []);
   }
 
+  private getSessionApprovedSet(sessionId: string): Set<string> {
+    let set = this.sessionApprovedTools.get(sessionId);
+    if (!set) {
+      if (this.sessionApprovedTools.size >= 50) {
+        const oldestKey = this.sessionApprovedTools.keys().next().value;
+        if (oldestKey) this.sessionApprovedTools.delete(oldestKey);
+      }
+      set = new Set<string>();
+      this.sessionApprovedTools.set(sessionId, set);
+    }
+    return set;
+  }
+
   async *send(input: AgentInput): AsyncIterable<AgentEvent> {
-    // 每次调用前重置状态
-    this.streamEventSeen = false;
-    // 重置会话级白名单（每个 send 调用是一次新的 turn，但 session 级应该保留）
-    // 注意：这里我们按 provider 实例生命周期保留，因为同一 agent 的同一会话复用同一实例
-    // 如果需要严格按 sessionId 隔离，可以在外部维护一个 map
+    const parseState = { streamEventSeen: false };
+    const approvedForThisSession = this.getSessionApprovedSet(input.sessionId);
 
     const args = [
       "-p", input.message,
       "--output-format", "stream-json",
       "--verbose",
-      "--include-partial-messages", // 启用真正的 token 流式输出
+      "--include-partial-messages",
     ];
 
-    // 续接外部 CC 的 session（电脑前跑的对话上下文）
     if (input.resumeSessionId) {
-      args.push("--resume", input.resumeSessionId);
+      args.push("--resume", assertSafeSessionId(input.resumeSessionId));
     }
 
-    // 能力白名单：传给 CLI 的 --allowedTools 参数
     if (this.allowedTools.length > 0) {
       args.push("--allowedTools", ...this.allowedTools);
     }
 
     const spawnCwd = input.cwd ?? process.cwd();
-    console.log(`[cc] spawn claude ${args.join(" ")} (cwd: ${spawnCwd})`);
+    console.log(`[cc] spawn claude (cwd: ${spawnCwd}, resume: ${Boolean(input.resumeSessionId)})`);
 
-    // stdin 设为 ignore —— CC 在 -p 模式下不期望 stdin 输入，
-    // 默认 pipe 但不关闭会让 CC 等 3 秒后触发 EBADF 写文件错误
-    // 注意：服务器必须用 npx tsx 直接启动，不能用 npm start / npm run dev
-    // （npm 会用 cmd /c 包一层重定向 stdout，导致 CC 子进程继承无效 fd 报 EBADF）
-    const child = spawn("claude", args, {
-      shell: true,
-      cwd: spawnCwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawnCliSafely("claude", args, spawnCwd);
 
     let fullText = "";
     let buffer = "";
-    let doneEmitted = false; // 标记是否已推送过 done/error（避免重复）
-    let stderrText = ""; // 收集 stderr，出错时返回给手机端
+    let doneEmitted = false;
+    let stderrText = "";
+    let aborted = false;
 
-    // 监听 stderr —— CC 报错（参数错、session 不存在、命令找不到）走 stderr，不读会被吞掉
-    child.stderr.on("data", (chunk: Buffer) => {
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child);
+    };
+    if (input.signal?.aborted) {
+      onAbort();
+      yield { type: "error", message: "操作已中止" };
+      return;
+    }
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    const execTimer = setTimeout(() => {
+      aborted = true;
+      killProcessTree(child);
+    }, DEFAULT_EXEC_TIMEOUT_MS);
+
+    child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
-      stderrText += text;
+      if (stderrText.length < MAX_STDERR_BYTES) {
+        stderrText += text.slice(0, MAX_STDERR_BYTES - stderrText.length);
+      }
       console.error(`[cc] stderr: ${text}`);
     });
 
-    // 监听 spawn 错误（如 claude 命令不存在）
     child.on("error", (err: Error) => {
       console.error(`[cc] spawn 错误:`, err);
-      stderrText += `\nspawn 错误: ${err.message}`;
+      if (stderrText.length < MAX_STDERR_BYTES) {
+        stderrText += `\nspawn 错误: ${err.message}`;
+      }
     });
 
     try {
+      if (!child.stdout) {
+        yield { type: "error", message: "CC 进程未提供标准输出流" };
+        return;
+      }
       for await (const chunk of child.stdout) {
+        if (aborted) {
+          yield { type: "error", message: "操作已中止" };
+          return;
+        }
         buffer += chunk.toString();
+        if (buffer.length > MAX_LINE_BUFFER_BYTES) {
+          killProcessTree(child);
+          yield { type: "error", message: "CC 输出缓冲区超出上限" };
+          return;
+        }
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
@@ -145,20 +179,17 @@ export class ClaudeCodeProvider implements AgentProvider {
             continue;
           }
 
-          const events = this.parseLine(parsed);
+          const events = this.parseLine(parsed, parseState);
 
-          // 危险工具审批拦截
           for (const evt of events) {
             if (evt.type === "tool_start" && evt.toolName && this.isDangerous(evt.toolName)) {
-              // 会话级白名单：已批准过的工具自动通过
-              if (this.sessionApprovedTools.has(evt.toolName)) {
+              if (approvedForThisSession.has(evt.toolName)) {
                 yield evt;
                 continue;
               }
 
-              yield evt; // 先推送 tool_start 事件让手机端看到
+              yield evt;
 
-              // 触发手机审批
               let result: ToolApprovalResult;
               if (input.requestApproval && evt.toolName && evt.input) {
                 result = await input.requestApproval({
@@ -168,21 +199,19 @@ export class ClaudeCodeProvider implements AgentProvider {
                   description: evt.tool,
                 });
               } else {
-                result = { decision: "approved" };
+                result = { decision: "denied", reason: "未配置审批通道，已默认拒绝高危操作" };
               }
 
               if (result.decision === "approved" || result.decision === "approved_for_session") {
                 if (result.decision === "approved_for_session") {
-                  this.sessionApprovedTools.add(evt.toolName);
+                  approvedForThisSession.add(evt.toolName);
                 }
-                // 批准了，继续执行（注意：CC 的 -p 模式已经执行完了，这里只是不杀进程）
-                // 对于 pre-execution 审批，这里才是真正的放行点
               } else if (result.decision === "denied") {
-                child.kill();
+                killProcessTree(child);
                 yield { type: "error", message: result.reason || `用户拒绝了工具调用：${evt.toolName}` };
                 return;
               } else if (result.decision === "aborted") {
-                child.kill();
+                killProcessTree(child);
                 yield { type: "error", message: "操作已中止" };
                 return;
               }
@@ -199,12 +228,11 @@ export class ClaudeCodeProvider implements AgentProvider {
         }
       }
 
-      // 处理剩余 buffer
       const trimmed = buffer.trim();
-      if (trimmed) {
+      if (trimmed && !aborted) {
         try {
           const parsed = JSON.parse(trimmed) as CCLine;
-          const events = this.parseLine(parsed);
+          const events = this.parseLine(parsed, parseState);
           for (const evt of events) {
             if (evt.type === "delta") fullText += evt.text;
             if (evt.type === "done") {
@@ -219,12 +247,12 @@ export class ClaudeCodeProvider implements AgentProvider {
         }
       }
 
-      // 如果没有 done/error 事件，补一个 done（CC 异常退出时的兜底）
       if (!doneEmitted) {
-        if (fullText) {
+        if (aborted) {
+          yield { type: "error", message: "操作已中止或超时" };
+        } else if (fullText) {
           yield { type: "done", text: fullText };
         } else if (stderrText) {
-          // stdout 空 + stderr 有内容 → CC 启动失败或运行报错
           const msg = stderrText.trim().split("\n").slice(-3).join(" | ");
           yield { type: "error", message: `CC 错误: ${msg}` };
         } else {
@@ -232,7 +260,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         }
       }
     } finally {
-      child.kill();
+      clearTimeout(execTimer);
+      input.signal?.removeEventListener("abort", onAbort);
+      killProcessTree(child);
     }
   }
 
@@ -241,26 +271,22 @@ export class ClaudeCodeProvider implements AgentProvider {
     return this.dangerousTools.has(toolName);
   }
 
-  /** 解析单行 JSON，转成 AgentEvent 列表（method 以访问 streamEventSeen 状态） */
-  private parseLine(line: CCLine): AgentEvent[] {
+  /** 解析单行 JSON，转成 AgentEvent 列表 */
+  private parseLine(line: CCLine, parseState: { streamEventSeen: boolean }): AgentEvent[] {
     const events: AgentEvent[] = [];
 
     switch (line.type) {
-      // 真正的 token 流式事件（--include-partial-messages 启用后）
       case "stream_event": {
-        this.streamEventSeen = true;
+        parseState.streamEventSeen = true;
         const evt = line.event;
         if (!evt) break;
 
         if (evt.type === "content_block_delta") {
           const delta = evt.delta;
-          // 文本 token → 推送 delta
           if (delta?.type === "text_delta" && delta.text) {
             events.push({ type: "delta", text: delta.text });
           }
-          // 工具调用的 input JSON 增量暂不处理（让 assistant 事件带完整 input 推送）
         }
-        // content_block_start / content_block_stop / message_* 不直接推送，由 assistant 事件统一处理 tool_use
         break;
       }
 
@@ -268,8 +294,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         const contents = line.message?.content ?? [];
         for (const c of contents) {
           if (c.type === "text" && c.text) {
-            // 仅在未启用 stream_event 时推送完整 text delta（避免和 stream_event 重复）
-            if (!this.streamEventSeen) {
+            if (!parseState.streamEventSeen) {
               events.push({ type: "delta", text: c.text });
             }
           } else if (c.type === "tool_use") {

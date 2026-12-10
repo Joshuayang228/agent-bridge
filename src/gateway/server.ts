@@ -3,11 +3,11 @@
  * 单端口复用：WebSocket 控制面 + 静态文件托管（Web App）
  */
 
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { WebSocketServer } from "ws";
 import type { ProviderRegistry } from "../providers/registry.js";
@@ -34,9 +34,11 @@ function getLocalIPs(): string[] {
       if (net.family !== "IPv4" || net.internal) continue;
       // 排除 APIPA link-local（169.254.x.x）—— 没有 DHCP 时网卡自分配的，手机访问不了
       if (net.address.startsWith("169.254.")) continue;
-      // Tailscale 的 100.64.0.0/10 段：第二段 64~127
-      const second = Number(net.address.split(".")[1]);
-      if (second >= 64 && second <= 127) {
+      // Tailscale 的 100.64.0.0/10 段：第一段 100 且第二段 64~127
+      const parts = net.address.split(".");
+      const first = Number(parts[0]);
+      const second = Number(parts[1]);
+      if (first === 100 && second >= 64 && second <= 127) {
         tailscale.push(net.address);
       } else {
         lan.push(net.address);
@@ -47,6 +49,11 @@ function getLocalIPs(): string[] {
   return [...tailscale, ...lan];
 }
 
+function isLoopbackRequest(req: IncomingMessage): boolean {
+  const addr = req.socket.remoteAddress ?? "";
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
 export function startServer(
   registry: ProviderRegistry,
   auth: AuthManager,
@@ -55,14 +62,24 @@ export function startServer(
   port = DEFAULT_PORT,
   sessionWatcher: SessionWatcher,
 ) {
-  const httpServer = createServer(async (req, res) => {
-    if (!req.url) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
+  const resolvedWebDir = resolve(WEB_DIR);
 
-    const url = new URL(req.url, `http://localhost:${port}`);
+  const httpServer = createServer(async (req, res) => {
+    try {
+      if (!req.url) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+
+      let url: URL;
+      try {
+        url = new URL(req.url, `http://localhost:${port}`);
+      } catch {
+        res.writeHead(400);
+        res.end("Bad request");
+        return;
+      }
 
     // /health 健康检查端点
     if (url.pathname === "/health") {
@@ -94,8 +111,16 @@ export function startServer(
       if (handled) return;
     }
 
-    // /pair 路由：返回注入配对码 + URL 的 HTML，用于主机端展示二维码给手机扫
+    // /pair 路由：仅允许本机回环或已携带有效 Bearer Token 访问，防止局域网/公网泄漏配对码
     if (url.pathname === "/pair") {
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
+      if (!isLoopbackRequest(req) && !auth.verify(bearerToken)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden: /pair is only accessible from localhost or with a valid token.");
+        return;
+      }
+
       const localIPs = getLocalIPs();
       const primaryIP = localIPs[0] ?? "localhost";
       const pairUrl = `http://${primaryIP}:${port}/?code=${auth.pairingCodeDisplay}`;
@@ -103,7 +128,7 @@ export function startServer(
         const html = await readFile(join(WEB_DIR, "pair.html"), "utf-8");
         const injected = html.replace(
           "</head>",
-          `  <script>window.__PAIR__ = ${JSON.stringify({ code: auth.pairingCodeDisplay, url: pairUrl, ips: localIPs })};</script>\n  </head>`,
+          `  <script>window.__PAIR__ = ${JSON.stringify({ code: auth.pairingCodeDisplay, url: pairUrl, ips: localIPs, port })};</script>\n  </head>`,
         );
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(injected);
@@ -118,16 +143,16 @@ export function startServer(
 
     if (filePath === "/") filePath = "/index.html";
 
-    const fullPath = join(WEB_DIR, filePath);
+    const fullPath = resolve(join(resolvedWebDir, filePath));
 
-    // 防止路径穿越
-    if (!fullPath.startsWith(WEB_DIR)) {
+    // 防止路径穿越（强制带路径分隔符前缀校验）
+    if (!fullPath.startsWith(resolvedWebDir + sep)) {
       res.writeHead(403);
       res.end("Forbidden");
       return;
     }
 
-    if (!existsSync(fullPath)) {
+    if (!existsSync(fullPath) || !statSync(fullPath).isFile()) {
       res.writeHead(404);
       res.end("Not found");
       return;
@@ -141,9 +166,16 @@ export function startServer(
       res.writeHead(500);
       res.end("Internal error");
     }
+    } catch (err) {
+      console.error("[Server] 未捕获的 HTTP 处理异常:", err);
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end("Internal error");
+      }
+    }
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+  const wss = new WebSocketServer({ server: httpServer, path: "/ws", maxPayload: 2 * 1024 * 1024 });
 
   wss.on("connection", createWsHandler(registry, auth, sessions, connections, sessionWatcher));
 
@@ -175,5 +207,7 @@ function getContentType(filePath: string): string {
   if (filePath.endsWith(".js")) return "application/javascript; charset=utf-8";
   if (filePath.endsWith(".css")) return "text/css; charset=utf-8";
   if (filePath.endsWith(".json")) return "application/json; charset=utf-8";
+  if (filePath.endsWith(".svg")) return "image/svg+xml";
+  if (filePath.endsWith(".png")) return "image/png";
   return "application/octet-stream";
 }

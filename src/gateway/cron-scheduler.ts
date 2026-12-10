@@ -18,6 +18,7 @@ export interface ScheduleConfig {
 
 export class CronScheduler {
   private timers: NodeJS.Timeout[] = [];
+  private inFlight = new Set<string>();
 
   constructor(
     private registry: ProviderRegistry,
@@ -35,8 +36,10 @@ export class CronScheduler {
   }
 
   private async trigger(s: ScheduleConfig) {
+    if (this.inFlight.has(s.agentId)) return;
     const provider = this.registry.get(s.agentId);
     if (!provider) return;
+    this.inFlight.add(s.agentId);
 
     // 推送「正在思考」通知
     this.connections.broadcast("notification", {
@@ -50,7 +53,10 @@ export class CronScheduler {
         sessionId: `cron-${Date.now()}`,
         agentId: s.agentId,
         message: s.prompt ?? "主动打个招呼，简短地说一句",
-        requestApproval: async () => ({ decision: "approved" as const }),
+        requestApproval: async () => ({
+          decision: "denied" as const,
+          reason: "定时任务不允许自动批准高危工具调用",
+        }),
       });
 
       let fullText = "";
@@ -70,6 +76,8 @@ export class CronScheduler {
       }
     } catch (err) {
       console.error(`[cron] agent "${s.agentId}" 触发失败:`, err instanceof Error ? err.message : err);
+    } finally {
+      this.inFlight.delete(s.agentId);
     }
   }
 

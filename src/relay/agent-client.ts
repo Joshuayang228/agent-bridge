@@ -43,28 +43,35 @@ export interface RelayAgentClientOptions {
   registerTimeoutMs?: number;
 }
 
+const MAX_PENDING_ACKS = 1000;
+const MAX_RECONNECT_DELAY_MS = 60_000;
+
 export class RelayAgentClient {
   private ws: WebSocket | null = null;
   private clientSeq = 0;
-  /** 已发出但未 ACK 的事件缓冲，重连后补发 */
+  /** 已发出但未 ACK 的事件缓冲，重连后补发（带上限防 OOM） */
   private pendingAcks = new Map<number, AgentEventEnvelope>();
   /** 已注册成功 */
   private registered = false;
   private closed = false;
+  private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private registerTimer: NodeJS.Timeout | null = null;
+  private readonly stableAgentId: string;
 
-  constructor(private opts: RelayAgentClientOptions) {}
+  constructor(private opts: RelayAgentClientOptions) {
+    this.stableAgentId = opts.agentId ?? this.defaultAgentId();
+  }
 
   /** 启动客户端，开始连接 relay */
   connect(): void {
-    if (this.closed) return;
+    if (this.closed || this.ws) return;
     this.opts.onStatusChange?.("connecting");
     this.doConnect();
   }
 
   private doConnect() {
-    if (this.closed) return;
+    if (this.closed || this.ws) return;
     console.log(`[relay-client] 连接 ${this.opts.relayUrl} ...`);
     const ws = new WebSocket(this.opts.relayUrl);
     this.ws = ws;
@@ -72,7 +79,6 @@ export class RelayAgentClient {
     ws.on("open", () => {
       console.log(`[relay-client] 连接已建立，发送注册`);
       this.sendRegister();
-      // 注册超时检测
       this.registerTimer = setTimeout(() => {
         if (!this.registered) {
           console.warn(`[relay-client] 注册超时，关闭重连`);
@@ -94,21 +100,19 @@ export class RelayAgentClient {
 
     ws.on("close", (code, reason) => {
       console.warn(`[relay-client] 连接关闭 code=${code} reason=${reason.toString()}`);
-      this.handleDisconnect(`closed: ${code}`);
+      this.handleDisconnect(code, `closed: ${code}`);
     });
 
     ws.on("error", (err) => {
       console.error(`[relay-client] 连接错误:`, err.message);
       this.opts.onStatusChange?.("error", err.message);
-      // error 后通常会 close，不在这里触发重连
     });
   }
 
   private sendRegister() {
-    const agentId = this.opts.agentId ?? this.defaultAgentId();
     const msg: AgentRegister = {
       kind: "agent_register",
-      agentId,
+      agentId: this.stableAgentId,
       token: this.opts.token,
       info: this.opts.agentInfo,
     };
@@ -120,13 +124,13 @@ export class RelayAgentClient {
       case "agent_register_result":
         if (msg.ok) {
           this.registered = true;
+          this.reconnectAttempts = 0;
           if (this.registerTimer) {
             clearTimeout(this.registerTimer);
             this.registerTimer = null;
           }
           console.log(`[relay-client] 注册成功`);
           this.opts.onStatusChange?.("online");
-          // 补发未 ACK 的事件
           this.resendPending();
         } else {
           console.error(`[relay-client] 注册失败: ${msg.error}`);
@@ -157,7 +161,7 @@ export class RelayAgentClient {
     }
   }
 
-  private handleDisconnect(reason: string) {
+  private handleDisconnect(code: number, reason: string) {
     this.registered = false;
     this.ws = null;
     if (this.registerTimer) {
@@ -166,10 +170,20 @@ export class RelayAgentClient {
     }
     this.opts.onStatusChange?.("offline", reason);
     if (this.closed) return;
-    // 重连
-    const interval = this.opts.reconnectIntervalMs ?? 5000;
-    console.log(`[relay-client] ${interval}ms 后重连...`);
-    this.reconnectTimer = setTimeout(() => this.doConnect(), interval);
+    // 4003 鉴权失败不再死循环重连
+    if (code === 4003) {
+      console.error(`[relay-client] Token 鉴权失败 (4003)，停止自动重连`);
+      return;
+    }
+    // 指数退避 + 抖动
+    const base = this.opts.reconnectIntervalMs ?? 5000;
+    const expDelay = Math.min(base * Math.pow(2, this.reconnectAttempts), MAX_RECONNECT_DELAY_MS);
+    const jitter = Math.floor(Math.random() * 500);
+    const delay = expDelay + jitter;
+    this.reconnectAttempts += 1;
+    console.log(`[relay-client] ${delay}ms 后重连 (attempt=${this.reconnectAttempts})...`);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => this.doConnect(), delay);
   }
 
   /** 推事件给 relay，relay 持久化后回 ACK */
@@ -178,11 +192,15 @@ export class RelayAgentClient {
     this.clientSeq++;
     const env: AgentEventEnvelope = {
       kind: "agent_event",
-      agentId: this.opts.agentId ?? this.defaultAgentId(),
+      agentId: this.stableAgentId,
       eventType,
       eventData,
       clientSeq: this.clientSeq,
     };
+    if (this.pendingAcks.size >= MAX_PENDING_ACKS) {
+      const oldestSeq = this.pendingAcks.keys().next().value;
+      if (oldestSeq !== undefined) this.pendingAcks.delete(oldestSeq);
+    }
     this.pendingAcks.set(this.clientSeq, env);
     this.sendEnvelope(env);
   }

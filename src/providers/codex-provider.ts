@@ -27,10 +27,17 @@
  * 避免误导用户。要实现真正的 pre-execution 审批需要 codex 的 hook 机制（待研究）。
  */
 
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { AgentConfig, AgentInput, AgentProvider, AgentEvent, ToolApprovalResult } from "./types.js";
 import type { AgentInfo } from "../protocol/frames.js";
+import {
+  assertSafeSessionId,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  killProcessTree,
+  MAX_LINE_BUFFER_BYTES,
+  MAX_STDERR_BYTES,
+  spawnCliSafely,
+} from "./process-utils.js";
 
 // codex exec --json 输出的行类型
 interface CodexExecLine {
@@ -52,8 +59,8 @@ interface CodexExecLine {
 export class CodexProvider implements AgentProvider {
   readonly info: AgentInfo;
   private dangerousTools: Set<string>;
-  // 会话级已批准的工具
-  private sessionApprovedTools = new Set<string>();
+  // 按 sessionId 隔离的会话级已批准工具白名单
+  private sessionApprovedTools = new Map<string, Set<string>>();
 
   constructor(config: AgentConfig) {
     this.info = {
@@ -65,41 +72,63 @@ export class CodexProvider implements AgentProvider {
     this.dangerousTools = new Set(config.dangerousTools ?? []);
   }
 
+  private getSessionApprovedSet(sessionId: string): Set<string> {
+    let set = this.sessionApprovedTools.get(sessionId);
+    if (!set) {
+      if (this.sessionApprovedTools.size >= 50) {
+        const oldestKey = this.sessionApprovedTools.keys().next().value;
+        if (oldestKey) this.sessionApprovedTools.delete(oldestKey);
+      }
+      set = new Set<string>();
+      this.sessionApprovedTools.set(sessionId, set);
+    }
+    return set;
+  }
+
   async *send(input: AgentInput): AsyncIterable<AgentEvent> {
+    const approvedForThisSession = this.getSessionApprovedSet(input.sessionId);
     const args = ["exec", "--json", "--sandbox", "workspace-write"];
 
-    // 工作目录：续接外部 session 时必须设为该 session 的 cwd，
-    // 否则 codex 在 Gateway 当前 cwd 找不到上下文相关文件
     const spawnCwd = input.cwd ?? process.cwd();
     args.push("-C", spawnCwd);
 
-    // 续接 codex session（input.resumeSessionId 在 index.ts 里由 codexSessionId 传入）
-    // 注意：resume 子命令必须放在 options 之后、prompt 之前
     if (input.resumeSessionId) {
-      args.push("resume", input.resumeSessionId);
+      args.push("resume", assertSafeSessionId(input.resumeSessionId));
     }
 
     args.push(input.message);
 
-    console.log(`[codex] spawn codex exec ${input.resumeSessionId ? "resume ... " : ""}"${input.message.slice(0, 30)}" (cwd: ${spawnCwd})`);
+    console.log(`[codex] spawn codex exec (cwd: ${spawnCwd}, resume: ${Boolean(input.resumeSessionId)})`);
 
-    const child = spawn("codex", args, {
-      shell: true,
-      cwd: spawnCwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawnCliSafely("codex", args, spawnCwd);
 
     let fullText = "";
     let buffer = "";
     let doneEmitted = false;
     let stderrText = "";
     let capturedSessionId: string | undefined;
+    let aborted = false;
 
-    child.stderr.on("data", (chunk: Buffer) => {
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child);
+    };
+    if (input.signal?.aborted) {
+      onAbort();
+      yield { type: "error", message: "操作已中止" };
+      return;
+    }
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    const execTimer = setTimeout(() => {
+      aborted = true;
+      killProcessTree(child);
+    }, DEFAULT_EXEC_TIMEOUT_MS);
+
+    child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
-      stderrText += text;
-      // codex 的 INFO/WARN 日志都走 stderr，只记 debug 级别，不刷屏
+      if (stderrText.length < MAX_STDERR_BYTES) {
+        stderrText += text.slice(0, MAX_STDERR_BYTES - stderrText.length);
+      }
       if (text.includes("ERROR") || text.includes("error")) {
         console.error(`[codex] stderr: ${text.trim().split("\n")[0]}`);
       }
@@ -107,12 +136,27 @@ export class CodexProvider implements AgentProvider {
 
     child.on("error", (err: Error) => {
       console.error(`[codex] spawn 错误:`, err);
-      stderrText += `\nspawn 错误: ${err.message}`;
+      if (stderrText.length < MAX_STDERR_BYTES) {
+        stderrText += `\nspawn 错误: ${err.message}`;
+      }
     });
 
     try {
+      if (!child.stdout) {
+        yield { type: "error", message: "Codex 进程未提供标准输出流" };
+        return;
+      }
       for await (const chunk of child.stdout) {
+        if (aborted) {
+          yield { type: "error", message: "操作已中止" };
+          return;
+        }
         buffer += chunk.toString();
+        if (buffer.length > MAX_LINE_BUFFER_BYTES) {
+          killProcessTree(child);
+          yield { type: "error", message: "Codex 输出缓冲区超出上限" };
+          return;
+        }
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
@@ -127,7 +171,6 @@ export class CodexProvider implements AgentProvider {
             continue;
           }
 
-          // 捕获 thread_id（= session_id）
           if (parsed.type === "thread.started" && parsed.thread_id) {
             capturedSessionId = parsed.thread_id;
             console.log(`[codex] 捕获 thread_id: ${capturedSessionId}`);
@@ -135,8 +178,7 @@ export class CodexProvider implements AgentProvider {
 
           for (const evt of this.parseLine(parsed)) {
             if (evt.type === "tool_start" && evt.toolName && this.isDangerous(evt.toolName)) {
-              // 会话级白名单
-              if (this.sessionApprovedTools.has(evt.toolName)) {
+              if (approvedForThisSession.has(evt.toolName)) {
                 yield evt;
                 continue;
               }
@@ -150,18 +192,18 @@ export class CodexProvider implements AgentProvider {
                   description: evt.tool,
                 });
               } else {
-                result = { decision: "approved" };
+                result = { decision: "denied", reason: "未配置审批通道，已默认拒绝高危操作" };
               }
               if (result.decision === "approved" || result.decision === "approved_for_session") {
                 if (result.decision === "approved_for_session") {
-                  this.sessionApprovedTools.add(evt.toolName);
+                  approvedForThisSession.add(evt.toolName);
                 }
               } else if (result.decision === "denied") {
-                child.kill();
+                killProcessTree(child);
                 yield { type: "error", message: result.reason || `用户拒绝了工具调用：${evt.toolName}` };
                 return;
               } else if (result.decision === "aborted") {
-                child.kill();
+                killProcessTree(child);
                 yield { type: "error", message: "操作已中止" };
                 return;
               }
@@ -179,64 +221,32 @@ export class CodexProvider implements AgentProvider {
         }
       }
 
-      // 处理剩余 buffer
       const trimmed = buffer.trim();
-      if (trimmed) {
+      if (trimmed && !aborted) {
         try {
           const parsed = JSON.parse(trimmed) as CodexExecLine;
           if (parsed.type === "thread.started" && parsed.thread_id) {
             capturedSessionId = parsed.thread_id;
           }
           for (const evt of this.parseLine(parsed)) {
-            if (evt.type === "tool_start" && evt.toolName && this.isDangerous(evt.toolName)) {
-              if (this.sessionApprovedTools.has(evt.toolName)) {
-                yield evt;
-                continue;
-              }
-              yield evt;
-              let result: ToolApprovalResult;
-              if (input.requestApproval && evt.toolName && evt.input) {
-                result = await input.requestApproval({
-                  id: evt.toolId ?? randomUUID(),
-                  toolName: evt.toolName,
-                  input: evt.input,
-                  description: evt.tool,
-                });
-              } else {
-                result = { decision: "approved" };
-              }
-              if (result.decision === "approved" || result.decision === "approved_for_session") {
-                if (result.decision === "approved_for_session") {
-                  this.sessionApprovedTools.add(evt.toolName);
-                }
-              } else if (result.decision === "denied") {
-                child.kill();
-                yield { type: "error", message: result.reason || `用户拒绝了工具调用：${evt.toolName}` };
-                return;
-              } else if (result.decision === "aborted") {
-                child.kill();
-                yield { type: "error", message: "操作已中止" };
-                return;
-              }
-            } else {
-              if (evt.type === "delta") fullText += evt.text;
-              if (evt.type === "done") {
-                doneEmitted = true;
-                yield { type: "done", text: fullText, sessionId: capturedSessionId };
-                continue;
-              }
-              if (evt.type === "error") doneEmitted = true;
-              yield evt;
+            if (evt.type === "delta") fullText += evt.text;
+            if (evt.type === "done") {
+              doneEmitted = true;
+              yield { type: "done", text: fullText, sessionId: capturedSessionId };
+              continue;
             }
+            if (evt.type === "error") doneEmitted = true;
+            yield evt;
           }
         } catch {
           // 忽略
         }
       }
 
-      // 兜底：codex 没发 turn.completed 时补 done
       if (!doneEmitted) {
-        if (capturedSessionId) {
+        if (aborted) {
+          yield { type: "error", message: "操作已中止或超时" };
+        } else if (capturedSessionId) {
           yield { type: "done", text: fullText, sessionId: capturedSessionId };
         } else if (stderrText) {
           const msg = stderrText.trim().split("\n").slice(-3).join(" | ");
@@ -248,7 +258,9 @@ export class CodexProvider implements AgentProvider {
         }
       }
     } finally {
-      child.kill();
+      clearTimeout(execTimer);
+      input.signal?.removeEventListener("abort", onAbort);
+      killProcessTree(child);
     }
   }
 

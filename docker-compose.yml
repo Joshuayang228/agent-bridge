@@ -1,22 +1,25 @@
 # Agent Bridge Relay - 云端部署
-# 使用：在服务器上创建 /root/agent-bridge-relay/ 目录，上传代码 + 此文件，
-# 创建 .env 填入 RELAY_TOKEN，然后 docker compose up -d --build
+# 用法：在 .env 中设置 RELAY_TOKEN 和 RELAY_PUBLIC_URL（建议前置 Nginx/Caddy 提供 HTTPS/WSS），
+# 然后执行 docker compose up -d --build
 services:
   relay:
     build: .
     container_name: agent-bridge-relay
     restart: unless-stopped
     ports:
-      - "18790:18790"
+      # 默认仅绑定宿主机回环，推荐由 Nginx/Caddy 反向代理并启用 TLS (wss://)
+      - "${RELAY_BIND_HOST:-127.0.0.1}:${RELAY_PORT:-18790}:18790"
     environment:
-      - RELAY_TOKEN=${RELAY_TOKEN}
+      - RELAY_TOKEN=${RELAY_TOKEN:?RELAY_TOKEN is required}
       - RELAY_PORT=18790
-      - RELAY_PUBLIC_URL=http://1.12.224.119:18790
+      - RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL:-http://localhost:18790}
     volumes:
       # SQLite 数据库持久化到宿主机
-      - ./data:/root/.agent-bridge
+      - ./data:/home/node/.agent-bridge
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "node", "-e", "require('http').get('http://localhost:18790/pair', r => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:18790/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3

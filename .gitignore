@@ -1,7 +1,14 @@
 node_modules/
 dist/
+data/
+coverage/
 _reference/
+.claude/
+.cursor/
 *.log
+*.db
+*.db-wal
+*.db-shm
 .env
 .git-commit-msg.txt
 *.tar.gz

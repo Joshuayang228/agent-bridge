@@ -6,7 +6,7 @@
       "type": "claude-code",
       "capabilities": ["chat", "shell", "files", "tools"],
       "allowedTools": ["Read", "Write", "Edit", "Grep", "Glob", "Bash"],
-      "dangerousTools": []
+      "dangerousTools": ["Bash", "Write", "Edit", "MultiEdit"]
     },
     {
       "id": "codex",
@@ -14,7 +14,7 @@
       "type": "codex",
       "capabilities": ["chat", "shell", "files", "tools"],
       "allowedTools": [],
-      "dangerousTools": []
+      "dangerousTools": ["shell", "command_execution", "file_write"]
     }
   ]
 }

@@ -2,8 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#1a1a2e">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Agent Bridge">
@@ -30,6 +31,10 @@
       position: fixed; top: 0; left: 0; width: 78vw; max-width: 320px; height: 100%;
       background: #0d0d1a; z-index: 50; transform: translateX(-100%);
       transition: transform 0.25s ease; display: flex; flex-direction: column;
+      padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+    }
+    @media (hover: none) {
+      .session-item .delete-btn, .copy-btn { opacity: 0.85 !important; }
     }
     #sidebar.open { transform: translateX(0); }
     #sidebar-header {
@@ -95,6 +100,30 @@
     }
     .session-item:hover { background: #1a1a4e; }
     .session-item.active { background: #0f3460; }
+    #cc-history-section { border-top: 1px solid #1a1a4e; margin-top: 8px; padding-top: 8px; }
+    .cc-history-header {
+      padding: 8px 12px; font-size: 11px; color: #7f8c8d;
+      font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;
+      display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer;
+    }
+    .cc-history-header:hover { color: #aab; }
+    .cc-history-toggle { transition: transform 0.2s; }
+    #cc-history-section.collapsed .cc-history-toggle { transform: rotate(-90deg); }
+    #cc-history-section.collapsed #cc-history-list { display: none; }
+    .cc-history-item {
+      padding: 8px 12px; border-radius: 6px; cursor: pointer;
+      margin-bottom: 2px; font-size: 12px;
+    }
+    .cc-history-item:hover { background: #1a1a4e; }
+    .cc-history-item.active { background: #0f3460; }
+    .cc-history-item .cc-title {
+      font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .cc-history-item .cc-meta {
+      font-size: 10px; color: #7f8c8d; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     .session-item .meta-wrap { flex: 1; min-width: 0; }
     .session-item .title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .session-item .meta { font-size: 11px; color: #7f8c8d; margin-top: 2px; }
@@ -435,6 +464,13 @@
       </div>
     </div>
     <div id="session-list"></div>
+    <div id="cc-history-section">
+      <div class="cc-history-header" id="cc-history-header">
+        <span>🧠 CC 历史会话</span>
+        <span class="cc-history-toggle" id="cc-history-toggle">▾</span>
+      </div>
+      <div id="cc-history-list"></div>
+    </div>
     <div id="system-info">
       <div class="info-row">
         <span class="info-label">运行时间</span>
@@ -534,6 +570,8 @@
     const externalMsgEls = new Map();
     let ws = null;
     let currentSessionId = null;
+    let currentCcSessionId = null;
+    let ccHistorySessions = [];
     let agentsCache = []; // 缓存 agents 元信息（用于审批弹窗显示 agent 名）
     let agentStatusCache = {}; // agentId → "online" | "offline"（relay 模式下跟踪 agent 上下线）
     let reconnectAttempts = 0;
@@ -574,42 +612,51 @@
     }
     function openSocket(token, pairingCode) {
       const wasAuthenticated = !!lastConnectToken;
+      if (ws) {
+        ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+        try { ws.close(); } catch {}
+      }
       setStatus(reconnectAttempts > 0 ? "reconnecting" : "disconnected",
                 reconnectAttempts > 0 ? "重连中..." : "连接中...");
-      // relay 模式连 /mobile，gateway 模式连 /ws
+      // 自动适配 http→ws / https→wss，relay 模式连 /mobile，gateway 模式连 /ws
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
       const wsPath = isRelayMode ? "/mobile" : "/ws";
-      const wsUrl = `ws://${location.host}${wsPath}`;
-      console.log(`[ws] 连接 ${wsUrl} relay=${isRelayMode} token=${!!token} code=${!!pairingCode}`);
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => {
-        console.log(`[ws] onopen, 发送 connect`);
+      const wsUrl = `${wsProto}//${location.host}${wsPath}`;
+      const sock = new WebSocket(wsUrl);
+      ws = sock;
+      sock.onopen = () => {
+        if (ws !== sock) return;
         sendReq("connect", { protocol: 1, token, pairingCode });
       };
-      ws.onclose = (e) => {
-        console.log(`[ws] onclose code=${e.code} reason=${e.reason} wasClean=${e.wasClean}`);
+      sock.onclose = (e) => {
+        if (ws !== sock) return;
         handleDisconnect(e.code, wasAuthenticated);
       };
-      ws.onerror = (e) => console.error(`[ws] onerror`, e);
-      ws.onmessage = onMessage;
+      sock.onerror = (e) => console.error(`[ws] onerror`, e);
+      sock.onmessage = onMessage;
     }
 
     function handleDisconnect(code, wasAuthenticated) {
       isRunning = false;
       updateRunningUI();
       stopSystemInfoPolling();
+      hideApproval();
+      approvalQueue.length = 0;
+      for (const [id, resolver] of pendingResolvers) {
+        pendingResolvers.delete(id);
+        resolver(null);
+      }
       if (currentMsgEl) {
         currentMsgEl.classList.remove("cursor");
         currentMsgEl = null;
       }
-      // 4001 = Gateway 认证失败，4003 = relay 认证失败，都不重连
       if (code === 4001 || code === 4003) {
         clearDeviceToken();
         showPairing();
-        $pairingError.textContent = "配对码无效，请重新输入";
+        $pairingError.textContent = "配对码无效或已过期，请重新输入";
         setStatus("disconnected", "未连接");
         return;
       }
-      // 其他断开自动重连（仅当之前已认证过）
       if (wasAuthenticated && lastConnectToken) {
         scheduleReconnect();
       } else {
@@ -620,11 +667,13 @@
     function scheduleReconnect() {
       if (reconnectTimer) return;
       reconnectAttempts++;
-      const delay = Math.min(30000, 1000 * Math.pow(1.5, reconnectAttempts));
+      const base = Math.min(30000, 1000 * Math.pow(1.5, reconnectAttempts));
+      const delay = base + Math.floor(Math.random() * 500);
       setStatus("reconnecting", `重连中(${reconnectAttempts})...`);
       if (reconnectAttempts === 1) showToast("连接断开，正在重连...", "error");
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
+        if (!lastConnectToken) return;
         if (lastConnectToken.type === "token") {
           openSocket(lastConnectToken.value, undefined);
         } else {
@@ -632,6 +681,23 @@
         }
       }, delay);
     }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && lastConnectToken && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        reconnectAttempts = 0;
+        if (lastConnectToken.type === "token") openSocket(lastConnectToken.value, undefined);
+        else openSocket(undefined, lastConnectToken.value);
+      }
+    });
+    window.addEventListener("online", () => {
+      if (lastConnectToken && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        reconnectAttempts = 0;
+        if (lastConnectToken.type === "token") openSocket(lastConnectToken.value, undefined);
+        else openSocket(undefined, lastConnectToken.value);
+      }
+    });
 
     function setStatus(cls, text) {
       $status.className = cls;
@@ -642,10 +708,18 @@
       const urlParams = new URLSearchParams(location.search);
       const pairCode = urlParams.get("code");
       const token = getDeviceToken();
-      // URL 带 ?code= 时优先用配对码（避免旧 token 干扰，特别是从本地 Gateway 切到 relay 时）
-      if (pairCode) connectWithPairingCode(pairCode);
-      else if (token) connectWithToken(token);
-      else showPairing();
+      if (pairCode) {
+        // 立即从地址栏清除一次性配对码，防止刷新重发过期码或泄漏到历史记录
+        urlParams.delete("code");
+        const cleanSearch = urlParams.toString();
+        const cleanUrl = location.pathname + (cleanSearch ? `?${cleanSearch}` : "") + location.hash;
+        history.replaceState(null, "", cleanUrl);
+        connectWithPairingCode(pairCode);
+      } else if (token) {
+        connectWithToken(token);
+      } else {
+        showPairing();
+      }
     }
 
     function showPairing() {
@@ -679,14 +753,21 @@
 
     // ─── 握手响应 ───
     function onMessage(ev) {
-      const frame = JSON.parse(ev.data);
-      console.log(`[ws] ← ${frame.type}${frame.ok !== undefined ? ` ok=${frame.ok}` : ""}${frame.method ? ` method=${frame.method}` : ""}${frame.event ? ` event=${frame.event}` : ""}`, frame.payload ?? frame.error ?? "");
+      let frame;
+      try {
+        frame = JSON.parse(ev.data);
+      } catch {
+        console.warn("[ws] 忽略无效 JSON 帧");
+        return;
+      }
+      if (!frame || typeof frame !== "object") return;
 
+      let handledByResolver = false;
       if (frame.type === "res") {
-        // 匹配 sendReq 的 Promise resolver
         if (pendingResolvers.has(frame.id)) {
           const resolver = pendingResolvers.get(frame.id);
           pendingResolvers.delete(frame.id);
+          handledByResolver = true;
           resolver(frame.ok ? frame.payload : null);
         }
       }
@@ -709,15 +790,17 @@
           renderAgentInfo(payload.agents);
           addSystem(`已连接，${payload.agents.length} 个 agent 可用`);
           loadSessions();
+          loadCcHistory();
           startSystemInfoPolling();
           if ("Notification" in window && Notification.permission === "default") {
             Notification.requestPermission();
           }
-          // relay 模式：记录当前最新 seq，重连后拉 since=lastSeq 的增量
+          // relay 模式：首次连接初始化 lastSeq，重连后拉 since=lastSeq 的增量
           if (isRelayMode && typeof payload.latestSeq === "number") {
-            // 首次连接时 lastSeq=0，不拉历史；重连时 lastSeq>0 才拉
             if (lastSeq > 0 && payload.latestSeq > lastSeq) {
               fetchHistorySince(lastSeq);
+            } else if (lastSeq === 0) {
+              lastSeq = payload.latestSeq;
             }
           }
         }
@@ -738,7 +821,7 @@
           loadSessions();
           closeSidebar();
         }
-        if (payload?.messages !== undefined) renderHistory(payload.messages, payload.hasMore);
+        if (payload?.messages !== undefined && !handledByResolver) renderHistory(payload.messages, payload.hasMore);
 
         // chat.send ack → 把 thinking 切换成 cursor
         if (payload?.status === "accepted") {
@@ -779,18 +862,23 @@
           lastSeq = Math.max(lastSeq, frame.seq);
         }
         const evt = frame.payload;
+        if (evt.sessionId && currentSessionId && evt.sessionId !== currentSessionId) {
+          if (evt.type === "approval_required") showApproval(evt);
+          return;
+        }
         if (evt.type === "delta") {
           if (!currentMsgEl) currentMsgEl = addMsg("", "agent");
           currentMsgEl.classList.add("cursor");
-          currentMsgEl.innerHTML = renderMarkdown(currentMsgEl.dataset.raw + evt.text);
-          currentMsgEl.dataset.raw = (currentMsgEl.dataset.raw || "") + evt.text;
+          const nextRaw = (currentMsgEl.dataset.raw || "") + (evt.text || "");
+          currentMsgEl.dataset.raw = nextRaw;
+          const bodyEl = currentMsgEl.querySelector(".msg-body") || currentMsgEl;
+          bodyEl.innerHTML = renderMarkdown(nextRaw);
           highlightCode(currentMsgEl);
           attachCopyButtons(currentMsgEl);
           scrollToBottom();
         } else if (evt.type === "tool_start") {
           if (currentMsgEl) currentMsgEl.classList.remove("cursor");
           addTool(evt.tool, false);
-          // 断开当前气泡，让下一段 delta 创建新气泡（实现 AI→工具→AI 顺序排布）
           currentMsgEl = null;
         } else if (evt.type === "tool_end") {
           addTool(`${evt.tool} → ${evt.result}`, true);
@@ -798,7 +886,8 @@
           showApproval(evt);
         } else if (evt.type === "done") {
           if (currentMsgEl) {
-            currentMsgEl.innerHTML = renderMarkdown(evt.text);
+            const bodyEl = currentMsgEl.querySelector(".msg-body") || currentMsgEl;
+            bodyEl.innerHTML = renderMarkdown(evt.text);
             highlightCode(currentMsgEl);
             attachCopyButtons(currentMsgEl);
             currentMsgEl.classList.remove("cursor");
@@ -921,6 +1010,11 @@
 
     // ─── 发送消息 ───
     $sendBtn.addEventListener("click", sendMessage);
+    $input.addEventListener("input", () => {
+      if (!isRunning && !$input.disabled) {
+        $sendBtn.disabled = !$input.value.trim();
+      }
+    });
     $input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
@@ -932,7 +1026,7 @@
       showToast("已请求停止");
     });
 
-    function sendMessage() {
+    async function sendMessage() {
       const text = $input.value.trim();
       if (!text) return;
       if (isRunning) {
@@ -942,14 +1036,18 @@
       if (!currentSessionId) {
         const agentId = currentAgentId;
         if (!agentId) return;
-        sendReq("sessions.create", { agentId, title: text.slice(0, 20) });
-        const wait = setInterval(() => {
-          if (currentSessionId) {
-            clearInterval(wait);
-            doSend(text);
-          }
-        }, 50);
-        return;
+        const res = await sendReq("sessions.create", { agentId, title: text.slice(0, 20) });
+        if (!res?.session) {
+          showToast("创建会话失败", "error");
+          return;
+        }
+        // currentSessionId 会在 onMessage 里被设置，这里再确认一下
+        if (!currentSessionId) {
+          currentSessionId = res.session.id;
+          currentAgentId = res.session.agentId;
+          renderAgentInfo(agentsCache);
+          loadSessions();
+        }
       }
       doSend(text);
     }
@@ -1034,22 +1132,28 @@
     $refreshBtn.addEventListener("click", refreshLatest);
 
     async function refreshLatest() {
-      if (!currentSessionId) return;
+      const isCcSession = !!currentCcSessionId;
+      if (!isCcSession && !currentSessionId) return;
       $refreshBtn.classList.add("spinning");
       try {
-        // 重新拉取最近 10 条历史消息，和当前已渲染的对比，追加缺失的新消息
-        const payload = await sendReq("chat.history", { sessionId: currentSessionId, limit: 10, offset: 0 });
+        const api = isCcSession ? "cc.history.messages" : "chat.history";
+        const params = isCcSession
+          ? { sessionId: currentCcSessionId, limit: 20, offset: 0 }
+          : { sessionId: currentSessionId, limit: 20, offset: 0 };
+        const payload = await sendReq(api, params);
         if (payload?.messages) {
-          const currentTexts = new Set();
+          const existingKeys = new Set();
           for (const el of $messages.querySelectorAll(".msg.agent, .msg.user")) {
-            if (el.dataset.raw) currentTexts.add(el.dataset.raw);
-            else if (el.classList.contains("user")) currentTexts.add(el.textContent);
+            if (el.dataset.timestamp) {
+              const role = el.classList.contains("agent") ? "assistant" : "user";
+              existingKeys.add(`${role}-${el.dataset.timestamp}`);
+            }
           }
           let added = 0;
           for (const msg of payload.messages) {
-            const text = msg.text || "";
-            if (!currentTexts.has(text) && text.trim()) {
-              addMsg(text, msg.role === "assistant" ? "agent" : msg.role);
+            const key = `${msg.role}-${msg.timestamp}`;
+            if (!existingKeys.has(key) && msg.text?.trim()) {
+              addMsg(msg.text, msg.role === "assistant" ? "agent" : msg.role, undefined, msg.timestamp);
               added++;
             }
           }
@@ -1115,6 +1219,82 @@
     // ─── 会话管理 ───
     let sessionsCache = [];
     function loadSessions() { sendReq("sessions.list", {}); }
+
+    // ─── CC 历史会话 ───
+    async function loadCcHistory() {
+      try {
+        const res = await sendReq("cc.history.list", { limit: 30 });
+        if (res?.available && res?.sessions) {
+          ccHistorySessions = res.sessions;
+          renderCcHistoryList();
+        }
+      } catch (e) {
+        console.error("[cc-history] 加载失败", e);
+      }
+    }
+
+    function renderCcHistoryList() {
+      const $list = document.getElementById("cc-history-list");
+      if (!ccHistorySessions.length) {
+        $list.innerHTML = '<div style="color:#7f8c8d;font-size:11px;padding:8px 12px;">暂无历史会话</div>';
+        return;
+      }
+      $list.innerHTML = "";
+      for (const s of ccHistorySessions) {
+        const el = document.createElement("div");
+        el.className = "cc-history-item" + (s.id === currentCcSessionId ? " active" : "");
+        const time = new Date(s.timestamp).toLocaleString("zh-CN", {
+          month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"
+        });
+        const project = s.project ? s.project.split(/[/\\]/).pop() : "";
+        el.innerHTML = `
+          <div class="cc-title">${escapeHtml(s.title)}</div>
+          <div class="cc-meta">${time} · ${escapeHtml(project)}</div>
+        `;
+        el.addEventListener("click", () => switchCcSession(s));
+        $list.appendChild(el);
+      }
+    }
+
+    async function switchCcSession(session) {
+      currentCcSessionId = session.id;
+      currentSessionId = null;
+      $messages.innerHTML = "";
+      historyOffset = 0;
+      hasMoreHistory = true;
+      loadingHistory = false;
+      isRunning = false;
+      updateRunningUI();
+      renderCcHistoryList();
+      closeSidebar();
+      // 加载最近 20 条消息
+      const res = await sendReq("cc.history.messages", { sessionId: session.id, limit: 20, offset: 0 });
+      if (res?.messages) {
+        for (const msg of res.messages) {
+          addMsg(msg.text, msg.role === "assistant" ? "agent" : msg.role, undefined, msg.timestamp);
+        }
+        hasMoreHistory = res.hasMore;
+        if (res.hasMore && res.messages.length > 0) {
+          showLoadMoreButton();
+        }
+        scrollToBottom();
+      }
+      // 输入框禁用（CC 历史只读）
+      $input.placeholder = "CC 历史会话（只读）";
+      $input.disabled = true;
+      $sendBtn.disabled = true;
+      // 更新标题
+      const agent = agentsCache.find((a) => a.id === "claude-code");
+      if (agent) {
+        $agentIcon.textContent = getAgentIcon("claude-code");
+        $agentName.textContent = agent.name;
+      }
+    }
+
+    // CC 历史折叠/展开
+    document.getElementById("cc-history-header").addEventListener("click", () => {
+      document.getElementById("cc-history-section").classList.toggle("collapsed");
+    });
 
     function renderSessionList(sessions) {
       // 分离外部 session 和普通 session
@@ -1226,11 +1406,17 @@
 
     function switchSession(session) {
       currentSessionId = session.id;
+      currentCcSessionId = null;
       currentAgentId = session.agentId;
       renderAgentInfo(agentsCache);
+      renderCcHistoryList();
       $messages.innerHTML = "";
       historyOffset = 0;
       hasMoreHistory = true;
+      // 恢复输入框
+      $input.placeholder = "输入消息...";
+      $input.disabled = false;
+      $sendBtn.disabled = !$input.value.trim();
       // 外部会话直接渲染 recentMessages，不发 chat.history（后端 SessionManager 里没有外部 session）
       if (session.isExternal && session.recentMessages) {
         for (const msg of session.recentMessages) {
@@ -1239,8 +1425,12 @@
         hasMoreHistory = false;
         scrollToBottom();
       } else {
-        // 初始只拉最近 10 条
-        sendReq("chat.history", { sessionId: session.id, limit: 10, offset: 0 });
+        // 初始只拉最近 10 条（显式使用返回的 payload 渲染，避免双重渲染）
+        sendReq("chat.history", { sessionId: session.id, limit: 10, offset: 0 }).then((res) => {
+          if (res?.messages !== undefined && currentSessionId === session.id) {
+            renderHistory(res.messages, res.hasMore);
+          }
+        });
       }
       loadSessions();
       closeSidebar();
@@ -1257,7 +1447,11 @@
         return;
       }
       for (const msg of messages) {
-        addMsg(msg.text, msg.role === "assistant" ? "agent" : msg.role);
+        addMsg(msg.text, msg.role === "assistant" ? "agent" : msg.role, undefined, msg.timestamp);
+      }
+      // 初始加载完后，如果还有更多，显示加载更多按钮
+      if (historyOffset === 0 && hasMoreHistory && messages.length > 0) {
+        showLoadMoreButton();
       }
       // 初始加载滚到底部
       if (historyOffset === 0) scrollToBottom();
@@ -1265,8 +1459,13 @@
 
     /** 下拉加载更多历史消息，插入到顶部，保持滚动位置 */
     function loadMoreHistory() {
-      if (loadingHistory || !hasMoreHistory || !currentSessionId) return;
+      if (loadingHistory || !hasMoreHistory) return;
+      const isCcSession = !!currentCcSessionId;
+      if (!isCcSession && !currentSessionId) return;
       loadingHistory = true;
+      // 移除加载更多按钮
+      const loadMoreBtn = document.getElementById("load-more-btn");
+      if (loadMoreBtn) loadMoreBtn.remove();
       // 显示加载提示
       const indicator = document.createElement("div");
       indicator.id = "load-more-indicator";
@@ -1277,7 +1476,12 @@
       const prevScrollHeight = $messages.scrollHeight;
       historyOffset += 10;
 
-      sendReq("chat.history", { sessionId: currentSessionId, limit: 10, offset: historyOffset }).then((payload) => {
+      const api = isCcSession ? "cc.history.messages" : "chat.history";
+      const params = isCcSession
+        ? { sessionId: currentCcSessionId, limit: 10, offset: historyOffset }
+        : { sessionId: currentSessionId, limit: 10, offset: historyOffset };
+
+      sendReq(api, params).then((payload) => {
         indicator.remove();
         loadingHistory = false;
         if (payload?.messages) {
@@ -1285,13 +1489,16 @@
           // 从旧到新插入到顶部
           for (let i = payload.messages.length - 1; i >= 0; i--) {
             const msg = payload.messages[i];
-            const el = createMsgEl(msg.text, msg.role === "assistant" ? "agent" : msg.role);
+            const el = createMsgEl(msg.text, msg.role === "assistant" ? "agent" : msg.role, undefined, msg.timestamp);
             $messages.insertBefore(el, $messages.firstChild);
           }
           // 保持滚动位置：补偿新增高度
           const addedHeight = $messages.scrollHeight - prevScrollHeight;
           $messages.scrollTop += addedHeight;
-          if (!hasMoreHistory) {
+          // 还有更多的话，显示加载更多按钮
+          if (hasMoreHistory) {
+            showLoadMoreButton();
+          } else {
             const end = document.createElement("div");
             end.style.cssText = "text-align:center;padding:8px;color:#7f8c8d;font-size:11px;";
             end.textContent = "—— 没有更多了 ——";
@@ -1299,6 +1506,19 @@
           }
         }
       });
+    }
+
+    function showLoadMoreButton() {
+      if (document.getElementById("load-more-btn")) return;
+      const btn = document.createElement("button");
+      btn.id = "load-more-btn";
+      btn.textContent = "↑ 加载更多历史消息";
+      btn.style.cssText = "display:block;width:100%;padding:10px;background:#1a1a2e;color:#8892b0;border:none;border-radius:8px;cursor:pointer;font-size:12px;margin-bottom:8px;";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        loadMoreHistory();
+      });
+      $messages.insertBefore(btn, $messages.firstChild);
     }
 
     // ─── 侧边栏 ───
@@ -1328,9 +1548,18 @@
     // ─── Markdown 渲染 ───
     function renderMarkdown(text) {
       const safe = String(text ?? "");
-      if (typeof marked === "undefined") return escapeHtml(safe);
+      if (typeof marked === "undefined" || typeof DOMPurify === "undefined") {
+        return escapeHtml(safe).replace(/\n/g, "<br>");
+      }
       const raw = marked.parse(safe, { breaks: true });
-      return DOMPurify.sanitize(raw);
+      const clean = DOMPurify.sanitize(raw);
+      const tpl = document.createElement("template");
+      tpl.innerHTML = clean;
+      tpl.content.querySelectorAll("a[href]").forEach((a) => {
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      });
+      return tpl.innerHTML;
     }
 
     // ─── 工具函数 ───
@@ -1401,10 +1630,15 @@
     }
 
     let currentApprovalId = null;
+    const approvalQueue = [];
 
-    function showApproval(evt) {
+    function renderApprovalItem(evt) {
       const $bar = document.getElementById("approval-bar");
-      const agentName = agentsCache.find((a) => a.id === currentAgentId)?.name || "未知 agent";
+      const targetAgentId = evt.agentId || currentAgentId;
+      const agentObj = Array.isArray(agentsCache)
+        ? agentsCache.find((a) => a.id === targetAgentId)
+        : (agentsCache && typeof agentsCache.get === "function" ? agentsCache.get(targetAgentId) : agentsCache?.[targetAgentId]);
+      const agentName = agentObj?.name || targetAgentId || "未知 agent";
       document.getElementById("approval-agent").textContent = agentName;
       const toolName = evt.toolName || "未知工具";
       let actionText = toolName;
@@ -1414,7 +1648,8 @@
         } else if (evt.input.file_path) {
           actionText = `${toolName}: ${evt.input.file_path}`;
         } else {
-          actionText = `${toolName}: ${JSON.stringify(evt.input).slice(0, 100)}`;
+          const serialized = JSON.stringify(evt.input);
+          actionText = `${toolName}: ${serialized.length > 400 ? serialized.slice(0, 400) + "…" : serialized}`;
         }
       } else if (evt.description) {
         actionText = evt.description;
@@ -1427,9 +1662,21 @@
       showToast("⚠️ 待审批操作", "error");
     }
 
+    function showApproval(evt) {
+      if (currentApprovalId && evt.id && evt.id !== currentApprovalId) {
+        approvalQueue.push(evt);
+        return;
+      }
+      renderApprovalItem(evt);
+    }
+
     function hideApproval() {
       document.getElementById("approval-bar").classList.remove("active");
       currentApprovalId = null;
+      if (approvalQueue.length > 0) {
+        const next = approvalQueue.shift();
+        if (next) renderApprovalItem(next);
+      }
     }
 
     document.getElementById("approve-btn").addEventListener("click", () => {
@@ -1448,9 +1695,10 @@
       hideApproval();
     });
 
-    function createMsgEl(text, role, agentName) {
+    function createMsgEl(text, role, agentName, timestamp) {
       const el = document.createElement("div");
       el.className = `msg ${role}`;
+      if (timestamp) el.dataset.timestamp = String(timestamp);
       if (role === "agent") {
         if (agentName) {
           const nameEl = document.createElement("span");
@@ -1459,6 +1707,7 @@
           el.appendChild(nameEl);
         }
         const body = document.createElement("div");
+        body.className = "msg-body";
         body.innerHTML = text ? renderMarkdown(text) : "";
         el.appendChild(body);
         el.dataset.raw = text || "";
@@ -1472,10 +1721,10 @@
       return el;
     }
 
-    function addMsg(text, role, agentName) {
+    function addMsg(text, role, agentName, timestamp) {
       const welcome = document.getElementById("welcome-card");
       if (welcome) welcome.remove();
-      const el = createMsgEl(text, role, agentName);
+      const el = createMsgEl(text, role, agentName, timestamp);
       $messages.appendChild(el);
       scrollToBottom();
       return el;
@@ -1486,6 +1735,7 @@
       if (welcome) welcome.remove();
       const el = document.createElement("div");
       el.className = "msg agent";
+      el.dataset.raw = "";
       const dots = document.createElement("span");
       dots.className = "thinking-dots";
       dots.innerHTML = "<span></span><span></span><span></span>";

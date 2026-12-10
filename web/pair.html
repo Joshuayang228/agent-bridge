@@ -75,10 +75,17 @@
     document.getElementById("pair-code").textContent = PAIR.code;
     document.getElementById("pair-url").textContent = PAIR.url || "(未获取到 URL)";
 
-    // 局域网 IP 列表
+    // 局域网 IP 列表（使用 DOM textContent 避免 XSS）
     const ipsEl = document.getElementById("ips");
+    const displayPort = PAIR.port || location.port || "18789";
     if (PAIR.ips && PAIR.ips.length > 0) {
-      ipsEl.innerHTML = "局域网地址：" + PAIR.ips.map((ip) => `<code>http://${ip}:18789/pair</code>`).join(" / ");
+      ipsEl.textContent = "局域网地址：";
+      PAIR.ips.forEach((ip, idx) => {
+        if (idx > 0) ipsEl.appendChild(document.createTextNode(" / "));
+        const codeEl = document.createElement("code");
+        codeEl.textContent = `${location.protocol}//${ip}:${displayPort}/pair`;
+        ipsEl.appendChild(codeEl);
+      });
     } else {
       ipsEl.textContent = "未检测到局域网 IP，可使用 localhost 在本机访问";
     }
