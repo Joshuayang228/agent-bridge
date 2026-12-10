@@ -41,19 +41,24 @@ export function spawnCliSafely(
     if (exe) {
       resolvedBin = exe;
     } else if (cmd) {
-      // 解析 npm .cmd shim 中的 "%dp0%\...\xxx.js" 并用 node 直接无 shell 启动
+      // 解析 npm .cmd shim 中的 "%dp0%\...\xxx.exe" 或 "%dp0%\...\xxx.js" 并无 shell 直接启动
       const content = readFileSync(cmd, "utf-8");
-      const match = content.match(/"%dp0%\\([^"]+\.(?:js|cjs|mjs))"/i);
-      if (match) {
-        const scriptPath = resolve(dirname(cmd), match[1]);
-        return spawn(process.execPath, [scriptPath, ...args], {
-          shell: false,
-          cwd,
-          env: process.env,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+      const exeMatch = content.match(/"%dp0%\\([^"]+\.exe)"/i);
+      if (exeMatch) {
+        resolvedBin = resolve(dirname(cmd), exeMatch[1]);
+      } else {
+        const jsMatch = content.match(/"%dp0%\\([^"]+\.(?:js|cjs|mjs))"/i);
+        if (jsMatch) {
+          const scriptPath = resolve(dirname(cmd), jsMatch[1]);
+          return spawn(process.execPath, [scriptPath, ...args], {
+            shell: false,
+            cwd,
+            env: process.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        }
+        resolvedBin = cmd;
       }
-      resolvedBin = cmd;
     }
   } catch {
     // 找不到时交由 spawn 返回标准 ENOENT
