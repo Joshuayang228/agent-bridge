@@ -3,73 +3,92 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#1a1a2e">
-  <title>扫码配对 — Agent Bridge</title>
+  <title>Agent Bridge · 扫码配对</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <style>
+    :root {
+      --bg-primary: #0d1117;
+      --bg-secondary: #161b22;
+      --bg-inset: #010409;
+      --text-primary: #e6edf3;
+      --text-secondary: #9aa4b2;
+      --text-muted: #6e7681;
+      --border-color: #30363d;
+      --border-subtle: rgba(240, 246, 252, 0.08);
+      --accent: #58a6ff;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Consolas, monospace;
+    }
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
-      background: #1a1a2e; color: #eee;
+      font-family: var(--font-ui);
+      background: var(--bg-primary); color: var(--text-primary);
       min-height: 100vh; display: flex; align-items: center; justify-content: center;
-      padding: 20px;
+      padding: 24px; -webkit-font-smoothing: antialiased;
     }
-    .container {
-      max-width: 420px; width: 100%; text-align: center;
-      background: #16213e; border: 1px solid #0f3460; border-radius: 16px;
-      padding: 28px 24px;
+    .card {
+      background: var(--bg-secondary); border: 1px solid var(--border-color);
+      border-radius: 20px; padding: 36px 32px; max-width: 420px; width: 100%;
+      text-align: center; box-shadow: 0 20px 56px rgba(0, 0, 0, 0.5);
     }
-    .logo { font-size: 36px; margin-bottom: 8px; }
-    h1 { font-size: 18px; margin-bottom: 4px; }
-    .subtitle { font-size: 13px; color: #7f8c8d; margin-bottom: 22px; line-height: 1.5; }
+    .brand-icon {
+      width: 44px; height: 44px; margin: 0 auto 14px; border-radius: 12px;
+      background: linear-gradient(135deg, #2563eb, #58a6ff);
+      display: flex; align-items: center; justify-content: center; color: #fff;
+    }
+    h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 6px; }
+    .subtitle { font-size: 13px; color: var(--text-secondary); margin-bottom: 24px; line-height: 1.6; }
     .qr-wrap {
-      background: #fff; padding: 16px; border-radius: 12px;
-      display: inline-block; margin-bottom: 18px;
+      background: #ffffff; padding: 14px; border-radius: 16px;
+      display: inline-block; margin-bottom: 22px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
     }
-    #qrcode { display: block; }
-    .pair-code {
+    .qr-wrap canvas { display: block; border-radius: 4px; }
+    .code {
+      font-family: var(--font-mono); font-variant-numeric: tabular-nums;
       font-size: 32px; font-weight: 700; letter-spacing: 10px;
-      color: #e94560; padding: 10px 16px;
-      background: #1a1a2e; border: 1px dashed #e94560;
-      border-radius: 8px; display: inline-block; margin-bottom: 14px;
-      font-family: monospace;
+      color: var(--text-primary); padding: 14px 20px;
+      background: var(--bg-inset); border: 1px solid var(--border-subtle);
+      border-radius: 12px; margin-bottom: 14px; display: inline-block;
+      padding-left: 30px;
     }
-    .pair-url {
-      font-size: 12px; color: #5dade2; word-break: break-all;
-      padding: 8px 12px; background: #1a1a2e; border-radius: 6px;
-      font-family: monospace; margin-bottom: 18px;
+    .url {
+      font-size: 12px; color: var(--accent); word-break: break-all;
+      background: var(--bg-inset); border: 1px solid var(--border-subtle);
+      padding: 8px 12px; border-radius: 8px;
+      margin-bottom: 18px; font-family: var(--font-mono);
     }
-    .tips { font-size: 12px; color: #7f8c8d; line-height: 1.6; }
+    .hint { font-size: 12px; color: var(--text-muted); line-height: 1.7; }
     .ips {
-      margin-top: 16px; font-size: 11px; color: #7f8c8d;
-      border-top: 1px solid #1a1a4e; padding-top: 12px;
+      margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-subtle);
+      font-size: 11.5px; color: var(--text-muted);
     }
-    .ips code { color: #5dade2; font-family: monospace; }
+    .ips code { color: var(--text-secondary); font-family: var(--font-mono); }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="logo">🌉</div>
+  <div class="card">
+    <div class="brand-icon" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+    </div>
     <h1>Agent Bridge 扫码配对</h1>
-    <p class="subtitle">用手机摄像头扫下方二维码<br>或手动输入配对码</p>
+    <p class="subtitle">用手机扫描下方二维码，或手动输入 6 位一次性配对码</p>
 
     <div class="qr-wrap">
-      <canvas id="qrcode"></canvas>
+      <canvas id="qrcode" width="220" height="220"></canvas>
     </div>
 
-    <div class="pair-code" id="pair-code">------</div>
+    <div><div class="code" id="pair-code">------</div></div>
+    <div class="url" id="pair-url">加载中...</div>
 
-    <div class="pair-url" id="pair-url">加载中...</div>
-
-    <div class="tips">
-      扫码后将自动打开手机端 Web App 并完成配对<br>
-      配对成功后此页面可关闭
+    <div class="hint">
+      仅限本机回环或授权访问 · 配对成功后可关闭此页
     </div>
 
     <div class="ips" id="ips"></div>
   </div>
 
   <script type="module">
-    // 服务端注入 window.__PAIR__
     const PAIR = window.__PAIR__ || { code: "------", url: "", ips: [] };
 
     document.getElementById("pair-code").textContent = PAIR.code;
@@ -87,21 +106,20 @@
         ipsEl.appendChild(codeEl);
       });
     } else {
-      ipsEl.textContent = "未检测到局域网 IP，可使用 localhost 在本机访问";
+      ipsEl.textContent = "本机回环访问已就绪";
     }
 
-    // 用 esm.sh 加载 qrcode（CORS 友好，不受 ORB 拦截）
     const canvas = document.getElementById("qrcode");
     if (PAIR.url) {
       try {
         const QRCode = (await import("https://esm.sh/qrcode@1.5.3")).default;
-        QRCode.toCanvas(canvas, PAIR.url, { width: 240, margin: 1 }, (err) => {
+        QRCode.toCanvas(canvas, PAIR.url, { width: 220, margin: 1 }, (err) => {
           if (err) console.error("二维码渲染失败:", err);
         });
       } catch (e) {
         canvas.replaceWith(Object.assign(document.createElement("div"), {
-          textContent: "二维码库加载失败，请检查网络",
-          style: "color:#e74c3c;padding:20px;",
+          textContent: "二维码库加载失败，请手动输入上方配对码",
+          style: "color:#f85149;padding:20px;font-size:13px;",
         }));
         console.error("qrcode 加载失败:", e);
       }
